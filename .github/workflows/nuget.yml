@@ -1,0 +1,88 @@
+name: Publish NuGet.org
+
+# Publicação do pacote Vip.PdfViewer no nuget.org via Trusted Publishing (OIDC), sem API key.
+# Roda SOMENTE no mirror GitHub (leandrovip/Vip.PdfViewer): o Trusted Publishing do nuget.org não aceita Gitea.
+# O repositório de origem é o Gitea.
+#
+# Pré-requisitos:
+#   - nuget.org → Trusted Publishing: política com Owner "leandrovip", Repository "Vip.PdfViewer", Workflow File "nuget.yml".
+#   - GitHub → Settings → Secrets: NUGET_USER = nome do perfil no nuget.org (não o e-mail).
+#   - workflow_dispatch só aparece/roda quando este arquivo existe na branch padrão (master) do GitHub.
+#
+# Versão: 1.0.<run_number> (+ sufixo opcional, ex.: -beta). Não altere <version> no nuspec: a 1.0.0 é a
+# versão local, usada pela Demo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      typeBuild:
+        description: "É beta? (digite -beta)"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy-package:
+    # Garante que não rode em forks nem no Gitea.
+    if: github.repository == 'leandrovip/Vip.PdfViewer'
+    # Windows: a Demo é WinForms .NET Framework 4.8.
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      VERSION_PACKAGE: 1.0.${{ github.run_number }}${{ github.event.inputs.typeBuild }}
+
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Exibir versão"
+        run: echo "Package $env:VERSION_PACKAGE"
+
+      - name: "Setup NuGet"
+        uses: NuGet/setup-nuget@v2
+
+      - name: "Setup MSBuild"
+        uses: microsoft/setup-msbuild@v2
+
+      - name: "Pack local (usado pela Demo)"
+        run: nuget pack nuget/Vip.PdfViewer.nuspec -OutputDirectory nuget -NonInteractive
+
+      - name: "Restore da Demo"
+        run: nuget restore src/Vip.PdfViewer.Demo.sln -NonInteractive
+
+      - name: "Build da Demo"
+        run: msbuild src/Vip.PdfViewer.Demo.sln /nologo /v:minimal /p:Configuration=Release "/p:Platform=Any CPU"
+
+      - name: "Conferir dlls na saída"
+        run: |
+          foreach ($dll in 'PdfiumViewer.dll', 'pdfium.dll') {
+            if (-not (Test-Path "src/Vip.PdfViewer.Demo/bin/Release/$dll")) { throw "$dll não foi copiada para a pasta de saída." }
+          }
+
+      - name: "Pack"
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          nuget pack nuget/Vip.PdfViewer.nuspec -Version $env:VERSION_PACKAGE -OutputDirectory artifacts -NonInteractive
+          Get-ChildItem artifacts | Format-Table Name, Length
+
+      - name: "Login no nuget.org (Trusted Publishing)"
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: "Publish"
+        # Caminho completo de cada pacote: o curinga "artifacts/*.nupkg" não é resolvido pelo dotnet nuget push no Windows.
+        run: |
+          $pacotes = Get-ChildItem "$env:GITHUB_WORKSPACE/artifacts" -Filter *.nupkg
+          if (-not $pacotes) { throw "Nenhum .nupkg encontrado em artifacts/ (verifique o passo Pack)." }
+          foreach ($pacote in $pacotes) {
+            dotnet nuget push $pacote.FullName --source https://api.nuget.org/v3/index.json --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --skip-duplicate
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao publicar $($pacote.Name)." }
+          }
